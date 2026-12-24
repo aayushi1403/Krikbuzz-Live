@@ -14,6 +14,7 @@ import { changeStatus, createMatch, getMatch, listMatches, predict, tick, HttpEr
 import { askMatch, chatHistory, leaderboard, sendChat } from './engagement.js';
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors({ origin: config.WEB_ORIGIN }));
 app.use(express.json({ limit: '32kb' }));
