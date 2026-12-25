@@ -11,10 +11,10 @@ test('Ask the Match uses OpenRouter and handles provider failures safely', async
   process.env.OPENAI_MODEL = 'test-openai-model';
   const { pool } = await import('./db.js');
   const { askMatch } = await import('./engagement.js');
-  const { HttpError } = await import('./matches.js');
   const { config } = await import('./config.js');
-  const match = { id: 'test', title: 'Test', teams: [], state: {}, status: 'running', sequence: '0' };
-  const deliveries = [{ innings: 1, over_number: 2, event: { runs: 4 } }];
+  const match = { id: 'test', title: 'Test', teams: [],
+    state: { innings: 1, runs: 42, wickets: 2, balls: 17 }, status: 'running', sequence: '0' };
+  const deliveries = [{ innings: 1, over_number: 3, event: { runs: 4, wicket: false, extra: false } }];
   const inserts: unknown[][] = [];
   t.mock.method(pool, 'query', (async (sql: string, values: unknown[]) => {
     if (sql.startsWith('INSERT INTO questions')) inserts.push(values);
@@ -44,19 +44,21 @@ test('Ask the Match uses OpenRouter and handles provider failures safely', async
   });
   assert.deepEqual(inserts[0]?.slice(1), ['test', 'user', question, 'Four runs.']);
 
-  const rejected = (message: string) => assert.rejects(askMatch('test', 'user', question),
-    (error: unknown) => error instanceof HttpError && error.status === 502 && error.message === message);
+  const scoreQuestion = 'What is the current score?';
+  const scoreAnswer = 'Innings 1: 42/2 after 2.5 overs.';
   for (const status of [401, 403, 429, 500]) {
     logs.length = 0;
     requests.length = 0;
     reply = async () => Response.json({ error: { message: 'test-private-key private question' } }, { status });
-    await rejected('AI provider unavailable');
+    assert.deepEqual(await askMatch('test', 'user', scoreQuestion), { question: scoreQuestion, answer: scoreAnswer });
     assert.equal(requests.length, 1);
     assert.deepEqual(logs, [['OpenRouter HTTP failure', { status }]]);
+    assert.deepEqual(inserts.at(-1)?.slice(1), ['test', 'user', scoreQuestion, scoreAnswer]);
   }
   logs.length = 0;
   reply = async () => { throw new Error('test-private-key private question'); };
-  await rejected('AI provider unavailable');
+  assert.equal((await askMatch('test', 'user', 'What happened on the last ball?')).answer,
+    'Recent deliveries (latest first) innings 1, over 3: 4 runs.');
   assert.deepEqual(logs, [['OpenRouter network failure']]);
   for (const response of [
     () => new Response('private question'),
@@ -65,23 +67,23 @@ test('Ask the Match uses OpenRouter and handles provider failures safely', async
     () => Response.json({ choices: [{ message: { content: 123 } }] }),
   ]) {
     reply = async () => response();
-    await rejected('AI returned no answer');
+    assert.equal((await askMatch('test', 'user', 'How many wickets have fallen?')).answer, scoreAnswer);
   }
-  assert.equal(inserts.length, 1);
-
+  // Even explicitly configured OpenAI credentials must never be used by this path.
   config.OPENAI_FALLBACK_ENABLED = 'true';
   requests.length = 0;
-  reply = async () => requests.length === 1
-    ? new Response('private question', { status: 503 })
-    : Response.json({ choices: [{ message: { content: 'Fallback answer.' } }] });
-  assert.equal((await askMatch('test', 'user', question)).answer, 'Fallback answer.');
-  assert.deepEqual(requests.map(request => request.url), [
-    'https://openrouter.ai/api/v1/chat/completions', 'https://api.openai.com/v1/chat/completions',
-  ]);
-  assert.equal(JSON.parse(String(requests[1]?.init?.body)).model, 'test-openai-model');
-  config.OPENAI_MODEL = undefined;
-  requests.length = 0;
   reply = async () => new Response('private question', { status: 503 });
-  await rejected('AI provider unavailable');
-  assert.equal(requests.length, 1);
+  assert.equal((await askMatch('test', 'user', 'Show recent deliveries')).answer,
+    'Recent deliveries (latest first) innings 1, over 3: 4 runs.');
+  assert.deepEqual(requests.map(request => request.url), ['https://openrouter.ai/api/v1/chat/completions']);
+  assert.equal((await askMatch('test', 'user', 'Who will win tomorrow?')).answer,
+    'I cannot answer that from the stored match data.');
+  deliveries.length = 0;
+  assert.equal((await askMatch('test', 'user', 'What happened on the last ball?')).answer,
+    'I cannot answer that from the stored match data.');
+  config.OPENROUTER_API_KEY = undefined;
+  requests.length = 0;
+  assert.equal((await askMatch('test', 'user', 'How many overs have been bowled?')).answer, scoreAnswer);
+  assert.equal(requests.length, 0);
+  assert.equal(inserts.at(-1)?.[4], scoreAnswer);
 });
