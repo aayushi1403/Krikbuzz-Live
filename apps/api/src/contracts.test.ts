@@ -8,7 +8,7 @@ test('milestone API contracts with an isolated in-memory database stub', async t
   // Override local configuration before importing the application. No database is contacted.
   process.env.DATABASE_URL = 'postgresql://localhost:1/not_a_real_database';
   process.env.JWT_SECRET = 'test-only-secret-at-least-32-characters';
-  process.env.OPENAI_API_KEY = 'test-only-key';
+  process.env.OPENROUTER_API_KEY = 'test-only-key';
   const { app } = await import('./index.js');
   assert.equal(app.get('trust proxy'), 1);
   const { pool } = await import('./db.js');

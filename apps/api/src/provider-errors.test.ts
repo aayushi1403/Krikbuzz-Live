@@ -4,7 +4,7 @@ import test from 'node:test';
 test('OpenAI failures log only safe diagnostics and return a generic error', async t => {
   process.env.DATABASE_URL = 'postgresql://localhost:1/not_a_real_database';
   process.env.JWT_SECRET = 'test-only-secret-at-least-32-characters';
-  process.env.OPENAI_API_KEY = 'test-private-key';
+  process.env.OPENROUTER_API_KEY = 'test-private-key';
   const { pool } = await import('./db.js');
   const { askMatch } = await import('./engagement.js');
   const { HttpError } = await import('./matches.js');
@@ -33,7 +33,7 @@ test('OpenAI failures log only safe diagnostics and return a generic error', asy
       error: { code: item.code, type: item.type, message: 'test-private-key private question' },
     }, { status: item.status, headers: { 'x-request-id': 'req_abc123' } });
     await rejected();
-    assert.deepEqual(logs, [['OpenAI HTTP failure', {
+    assert.deepEqual(logs, [['OpenRouter HTTP failure', {
       status: item.status, requestId: 'req_abc123', code: item.code, type: item.type,
     }]]);
   }
@@ -42,15 +42,15 @@ test('OpenAI failures log only safe diagnostics and return a generic error', asy
     error: { code: 'test-private-key', type: question, message: question },
   }, { status: 400, headers: { 'x-request-id': 'test-private-key' } });
   await rejected();
-  assert.deepEqual(logs, [['OpenAI HTTP failure', { status: 400, requestId: null, code: null, type: null }]]);
+  assert.deepEqual(logs, [['OpenRouter HTTP failure', { status: 400, requestId: null, code: null, type: null }]]);
 
   logs.length = 0;
   reply = async () => new Response('private question', { status: 502 });
   await rejected();
-  assert.deepEqual(logs, [['OpenAI HTTP failure', { status: 502, requestId: null, code: null, type: null }]]);
+  assert.deepEqual(logs, [['OpenRouter HTTP failure', { status: 502, requestId: null, code: null, type: null }]]);
 
   logs.length = 0;
   reply = async () => { throw new Error('test-private-key and private question'); };
   await rejected();
-  assert.deepEqual(logs, [['OpenAI network failure']]);
+  assert.deepEqual(logs, [['OpenRouter network failure']]);
 });
