@@ -4,6 +4,7 @@ import helmet from 'helmet';
 import { rateLimit } from 'express-rate-limit';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { z, ZodError } from 'zod';
 import type { Request, Response, NextFunction } from 'express';
@@ -13,7 +14,8 @@ import { authenticate, admin, hashPassword, verifyPassword, issueToken, type Ide
 import { changeStatus, createMatch, getMatch, listMatches, predict, tick, HttpError } from './matches.js';
 import { askMatch, chatHistory, leaderboard, sendChat } from './engagement.js';
 
-const app = express();
+export const app = express();
+app.set('trust proxy', 1);
 app.use(helmet());
 app.use(cors({ origin: config.WEB_ORIGIN }));
 app.use(express.json({ limit: '32kb' }));
@@ -31,7 +33,7 @@ app.param('id', (_req, _res, next, id: string) => {
 });
 app.get('/api/health', async (_req, res) => {
   await pool.query('SELECT 1');
-  res.json({ ok: true });
+  res.json({ status: 'ok' });
 });
 app.post('/api/auth/signup', authLimit, async (req, res) => {
   const input = credentials.extend({ displayName: z.string().trim().min(2).max(40) }).parse(req.body);
@@ -63,6 +65,16 @@ app.get('/api/matches/:id/deliveries', async (req, res) => {
   const result = await pool.query(
     'SELECT sequence,innings,over_number,event FROM deliveries WHERE match_id=$1 ORDER BY sequence DESC LIMIT 120', [req.params.id]);
   res.json(result.rows);
+});
+const ballsQuery = z.object({ since: z.string().regex(/^\d+$/).transform(Number)
+  .refine(Number.isSafeInteger).optional().default(0) });
+app.get('/api/matches/:id/balls', async (req, res) => {
+  const { since } = ballsQuery.parse(req.query);
+  await getMatch(String(req.params.id));
+  const result = await pool.query<{ seq: string; innings: number; over_number: number; event: unknown }>(
+    'SELECT sequence AS seq,innings,over_number,event FROM deliveries WHERE match_id=$1 AND sequence>$2 ORDER BY sequence ASC',
+    [req.params.id, since]);
+  res.json({ balls: result.rows.map(row => ({ ...row, seq: Number(row.seq) })) });
 });
 app.get('/api/matches/:id/scorecard', async (req, res) => {
   const match = await getMatch(String(req.params.id));
@@ -109,6 +121,11 @@ app.post('/api/matches/:id/questions', authenticate, askLimit, async (req, res) 
   const { question } = z.object({ question: z.string().trim().min(3).max(500) }).parse(req.body);
   res.json(await askMatch(String(req.params.id), identity(res).id, question));
 });
+app.post('/api/matches/:id/ask', authenticate, askLimit, async (req, res) => {
+  const { question } = z.object({ question: z.string().trim().min(3).max(500) }).parse(req.body);
+  const { answer } = await askMatch(String(req.params.id), identity(res).id, question);
+  res.json({ answer });
+});
 app.post('/api/matches/:id/commentary', authenticate, askLimit, async (req, res) => {
   const brief = await askMatch(String(req.params.id), identity(res).id,
     'Provide a short factual broadcast commentary on the latest play and match situation.');
@@ -120,13 +137,19 @@ app.post('/api/admin/matches', authenticate, admin, async (req, res) => {
   const input = z.object({ title: z.string().trim().min(3).max(100), teams: z.array(teamSchema).length(2) }).parse(req.body);
   res.status(201).json(await createMatch(input.title, input.teams));
 });
+async function simulateMatch(id: string) {
+  const match = await tick(id);
+  if (!match) throw new HttpError(409, 'Match must be running');
+  publish(match.id, { type: 'match', match });
+  return match;
+}
+app.post('/api/matches/:id/simulate', authenticate, admin, async (req, res) => {
+  res.json(await simulateMatch(String(req.params.id)));
+});
 app.post('/api/admin/matches/:id/:action', authenticate, admin, async (req, res) => {
   const action = z.enum(['start', 'pause', 'step']).parse(req.params.action);
   if (action === 'step') {
-    const match = await tick(String(req.params.id));
-    if (!match) throw new HttpError(409, 'Match must be running');
-    publish(match.id, { type: 'match', match });
-    res.json(match);
+    res.json(await simulateMatch(String(req.params.id)));
   } else {
     const match = await changeStatus(String(req.params.id), action);
     publish(match.id, { type: 'match', match });
@@ -164,25 +187,28 @@ server.on('upgrade', (request, socket, head) => {
     ws.on('error', () => subscriptions.delete(ws));
   });
 });
-let ticking = false;
-const timer = setInterval(async () => {
-  if (ticking) return;
-  ticking = true;
-  try {
-    const running = await pool.query("SELECT id FROM matches WHERE status='running'");
-    for (const row of running.rows) {
-      const match = await tick(row.id);
-      if (match) publish(match.id, { type: 'match', match });
-    }
-  } catch (error) { console.error('Simulation tick failed', error); }
-  finally { ticking = false; }
-}, config.SIMULATION_INTERVAL_MS);
-server.listen(config.API_PORT, () => console.log('API listening on port ' + config.API_PORT));
-async function shutdown() {
-  clearInterval(timer);
-  for (const socket of subscriptions.keys()) socket.close();
-  sockets.close();
-  server.close(async () => { await pool.end(); });
+function start() {
+  let ticking = false;
+  const timer = setInterval(async () => {
+    if (ticking) return;
+    ticking = true;
+    try {
+      const running = await pool.query("SELECT id FROM matches WHERE status='running'");
+      for (const row of running.rows) {
+        const match = await tick(row.id);
+        if (match) publish(match.id, { type: 'match', match });
+      }
+    } catch (error) { console.error('Simulation tick failed', error); }
+    finally { ticking = false; }
+  }, config.SIMULATION_INTERVAL_MS);
+  server.listen(config.API_PORT, () => console.log('API listening on port ' + config.API_PORT));
+  async function shutdown() {
+    clearInterval(timer);
+    for (const socket of subscriptions.keys()) socket.close();
+    sockets.close();
+    server.close(async () => { await pool.end(); });
+  }
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) start();
